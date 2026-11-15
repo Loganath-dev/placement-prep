@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { PREMIUM_ANNUAL_PRICE_INR, PREMIUM_SIX_MONTH_PRICE_INR } from "@/lib/access"
-import { LEGACY_ANNUAL_PLAN_KEY, PREMIUM_ANNUAL_PLAN_KEY, PREMIUM_SIX_MONTH_PLAN_KEY } from "@/lib/subscriptions/plans"
+import {
+  LEGACY_ANNUAL_PLAN_KEY,
+  LEGACY_LIFETIME_PLAN_KEY,
+  PREMIUM_ANNUAL_PLAN_KEY,
+  PREMIUM_SIX_MONTH_PLAN_KEY,
+} from "@/lib/subscriptions/plans"
 import { hmacSha256Hex } from "@/lib/crypto/edge-hmac"
 
 // ── Mocks ─────────────────────────────────────────────────────────────────────
@@ -52,6 +57,28 @@ function jsonRequest(body: unknown) {
   })
 }
 
+async function withoutUpstash<T>(run: () => Promise<T>): Promise<T> {
+  const originalNodeEnv = process.env.NODE_ENV
+  const originalUrl = process.env.UPSTASH_REDIS_REST_URL
+  const originalToken = process.env.UPSTASH_REDIS_REST_TOKEN
+  process.env.NODE_ENV = "production"
+  delete process.env.UPSTASH_REDIS_REST_URL
+  delete process.env.UPSTASH_REDIS_REST_TOKEN
+
+  try {
+    const actual = await vi.importActual<typeof import("@/lib/rate-limit")>("@/lib/rate-limit")
+    vi.mocked(rateLimit).mockImplementation(actual.rateLimit)
+    return await run()
+  } finally {
+    if (originalNodeEnv === undefined) delete process.env.NODE_ENV
+    else process.env.NODE_ENV = originalNodeEnv
+    if (originalUrl === undefined) delete process.env.UPSTASH_REDIS_REST_URL
+    else process.env.UPSTASH_REDIS_REST_URL = originalUrl
+    if (originalToken === undefined) delete process.env.UPSTASH_REDIS_REST_TOKEN
+    else process.env.UPSTASH_REDIS_REST_TOKEN = originalToken
+  }
+}
+
 const originalRazorpayKeyId = process.env.RAZORPAY_KEY_ID
 const originalRazorpayKeySecret = process.env.RAZORPAY_KEY_SECRET
 
@@ -88,11 +115,41 @@ describe("POST /api/razorpay/order", () => {
     expect(res.status).toBe(401)
   })
 
-  it("500s when Razorpay is not configured", async () => {
+  it("503s when Razorpay is not configured", async () => {
     mockAuth(USER)
     vi.mocked(getRazorpayEnvOrNull).mockReturnValue(null)
     const res = await orderPOST(jsonRequest({ planKey: PREMIUM_ANNUAL_PLAN_KEY }))
-    expect(res.status).toBe(500)
+    expect(res.status).toBe(503)
+  })
+
+  it("returns a safe retry response and logs an unavailable Razorpay API", async () => {
+    mockAuth(USER)
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("network down") }))
+    const res = await orderPOST(jsonRequest({ planKey: PREMIUM_ANNUAL_PLAN_KEY }))
+    expect(res.status).toBe(502)
+    expect(await res.json()).toMatchObject({ errorCode: "RAZORPAY_UNAVAILABLE" })
+  })
+
+  it("does not return provider credential details when credentials are rejected", async () => {
+    mockAuth(USER)
+    vi.stubGlobal("fetch", vi.fn(async () => ({
+      ok: false,
+      status: 401,
+      json: async () => ({ error: { description: "secret provider diagnostic" } }),
+    })))
+    const res = await orderPOST(jsonRequest({ planKey: PREMIUM_ANNUAL_PLAN_KEY }))
+    expect(res.status).toBe(503)
+    const body = await res.json()
+    expect(body.errorCode).toBe("RAZORPAY_INVALID_CREDENTIALS")
+    expect(JSON.stringify(body)).not.toContain("secret provider diagnostic")
+  })
+
+  it("returns a retryable response for Razorpay rate limiting", async () => {
+    mockAuth(USER)
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false, status: 429, json: async () => ({}) })))
+    const res = await orderPOST(jsonRequest({ planKey: PREMIUM_ANNUAL_PLAN_KEY }))
+    expect(res.status).toBe(503)
+    expect(await res.json()).toMatchObject({ errorCode: "RAZORPAY_RATE_LIMITED" })
   })
 
   it("429s when rate limited", async () => {
@@ -114,7 +171,7 @@ describe("POST /api/razorpay/order", () => {
   it("creates the six-month order for its server-owned amount", async () => {
     mockAuth(USER)
     const expectedAmount = PREMIUM_SIX_MONTH_PRICE_INR * 100
-    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => ({
+    const fetchMock = vi.fn(async () => ({
       ok: true,
       json: async () => ({ id: "order_6m", amount: expectedAmount, currency: "INR" }),
     }))
@@ -130,7 +187,7 @@ describe("POST /api/razorpay/order", () => {
 
   it("creates an order tied to the user and returns checkout fields", async () => {
     mockAuth(USER)
-    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => ({
+    const fetchMock = vi.fn(async () => ({
       ok: true,
       json: async () => ({ id: "order_1", amount: AMOUNT, currency: "INR" }),
     }))
@@ -146,6 +203,21 @@ describe("POST /api/razorpay/order", () => {
     const sentBody = JSON.parse(init.body as string)
     expect(sentBody.notes.user_id).toBe(USER.id)
     expect(sentBody.amount).toBe(AMOUNT)
+  })
+
+  it("creates an order in production with the real limiter and no Upstash credentials", async () => {
+    await withoutUpstash(async () => {
+      mockAuth(USER)
+      vi.stubGlobal("fetch", vi.fn(async () => ({
+        ok: true,
+        json: async () => ({ id: "order_no_redis", amount: AMOUNT, currency: "INR" }),
+      })))
+
+      const res = await orderPOST(jsonRequest({ planKey: PREMIUM_ANNUAL_PLAN_KEY }))
+
+      expect(res.status).toBe(200)
+      expect((await res.json()).orderId).toBe("order_no_redis")
+    })
   })
 })
 
@@ -218,6 +290,22 @@ describe("POST /api/razorpay/verify", () => {
     expect(recordAffiliateCommission).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ commissionAmount: 5000, planKey: PREMIUM_ANNUAL_PLAN_KEY }))
   })
 
+  it("verifies payment in production with the real limiter and no Upstash credentials", async () => {
+    await withoutUpstash(async () => {
+      mockAuth(USER)
+      mockOrderFetch({ notes: { user_id: USER.id, plan_key: PREMIUM_ANNUAL_PLAN_KEY }, amount: AMOUNT, currency: "INR" })
+
+      const res = await verifyPOST(jsonRequest({
+        razorpay_order_id: orderId,
+        razorpay_payment_id: paymentId,
+        razorpay_signature: await validSignature(),
+      }))
+
+      expect(res.status).toBe(200)
+      expect(recordPaymentOnce).toHaveBeenCalledOnce()
+    })
+  })
+
   it("returns a retryable reconciliation error if affiliate commission persistence fails", async () => {
     mockAuth(USER)
     mockOrderFetch({ notes: { user_id: USER.id, plan_key: PREMIUM_ANNUAL_PLAN_KEY }, amount: AMOUNT, currency: "INR" })
@@ -245,6 +333,53 @@ describe("POST /api/razorpay/verify", () => {
     expect(res.status).toBe(200)
     expect(grantPremiumForPayment).toHaveBeenCalledWith(expect.anything(), { paymentId, userId: USER.id, days: 180 })
     expect(recordAffiliateCommission).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ commissionAmount: 2500, planKey: PREMIUM_SIX_MONTH_PLAN_KEY }))
+  })
+
+  it("preserves current prices and verifies historical ₹249 purchases", async () => {
+    expect(PREMIUM_SIX_MONTH_PRICE_INR).toBe(299)
+    expect(PREMIUM_ANNUAL_PRICE_INR).toBe(499)
+    mockAuth(USER)
+    mockOrderFetch({
+      notes: { user_id: USER.id, plan_key: LEGACY_ANNUAL_PLAN_KEY },
+      amount: 24900,
+      currency: "INR",
+    })
+
+    const res = await verifyPOST(jsonRequest({
+      razorpay_order_id: orderId,
+      razorpay_payment_id: paymentId,
+      razorpay_signature: await validSignature(),
+    }))
+
+    expect(res.status).toBe(200)
+    expect(grantPremiumForPayment).toHaveBeenCalledWith(expect.anything(), { paymentId, userId: USER.id, days: 365 })
+    expect(recordAffiliateCommission).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      paymentAmount: 24900,
+      commissionAmount: 2500,
+      planKey: LEGACY_ANNUAL_PLAN_KEY,
+    }))
+  })
+
+  it("preserves explicit historical ₹249 lifetime entitlements", async () => {
+    mockAuth(USER)
+    mockOrderFetch({
+      notes: { user_id: USER.id, plan_key: LEGACY_LIFETIME_PLAN_KEY },
+      amount: 24900,
+      currency: "INR",
+    })
+
+    const res = await verifyPOST(jsonRequest({
+      razorpay_order_id: orderId,
+      razorpay_payment_id: paymentId,
+      razorpay_signature: await validSignature(),
+    }))
+
+    expect(res.status).toBe(200)
+    expect(grantPremiumForPayment).toHaveBeenCalledWith(expect.anything(), { paymentId, userId: USER.id, days: null })
+    expect(recordAffiliateCommission).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      commissionAmount: 0,
+      planKey: LEGACY_LIFETIME_PLAN_KEY,
+    }))
   })
 
   it("does not activate an authorized but uncaptured payment", async () => {
@@ -390,6 +525,29 @@ describe("POST /api/razorpay/webhook", () => {
     }))
     expect(grantPremiumForPayment).toHaveBeenCalledWith(expect.anything(), { paymentId: "pay_9", userId: USER.id, days: 365 })
     expect(recordAffiliateCommission).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ commissionAmount: 5000, planKey: PREMIUM_ANNUAL_PLAN_KEY }))
+  })
+
+  it("processes a signed webhook in production with Upstash credentials absent", async () => {
+    await withoutUpstash(async () => {
+      mockTrustedResources({
+        id: "order_9",
+        amount: AMOUNT,
+        currency: "INR",
+        notes: { user_id: USER.id, plan_key: PREMIUM_ANNUAL_PLAN_KEY },
+      })
+      const payload = {
+        event: "payment.captured",
+        payload: {
+          payment: { entity: { id: "pay_9", status: "captured", order_id: "order_9", amount: AMOUNT, currency: "INR" } },
+        },
+      }
+
+      const res = await webhookPOST(signedRequest(payload, await sign(payload)))
+
+      expect(res.status).toBe(200)
+      expect(recordPaymentOnce).toHaveBeenCalledOnce()
+      expect(grantPremiumForPayment).toHaveBeenCalledOnce()
+    })
   })
 
   it("acknowledges a duplicate signed delivery for the same payment idempotently", async () => {

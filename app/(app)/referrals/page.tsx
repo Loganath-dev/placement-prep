@@ -49,6 +49,7 @@ export default function ReferralsPage() {
   const { userId } = useStore()
   const [data, setData] = React.useState<AffiliateData | null>(null)
   const [loading, setLoading] = React.useState(true)
+  const [loadError, setLoadError] = React.useState<string | null>(null)
   const [saving, setSaving] = React.useState(false)
   const [termsAccepted, setTermsAccepted] = React.useState(false)
   const [privacyAccepted, setPrivacyAccepted] = React.useState(false)
@@ -59,6 +60,8 @@ export default function ReferralsPage() {
   const [upiName, setUpiName] = React.useState("")
 
   const load = React.useCallback(async () => {
+    setLoading(true)
+    setLoadError(null)
     try {
       const response = await fetch("/api/affiliate/dashboard", { cache: "no-store" })
       const result = await readApiResponse(response)
@@ -69,7 +72,7 @@ export default function ReferralsPage() {
         setUpiName(result.account.upi_name)
       }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Could not load affiliate account.")
+      setLoadError(error instanceof Error ? error.message : "Could not load affiliate account. Please try again.")
     } finally {
       setLoading(false)
     }
@@ -168,6 +171,16 @@ export default function ReferralsPage() {
   }
 
   if (loading) return <div className="space-y-4"><PageHeader eyebrow="Affiliate programme" title="Refer students. Earn rewards." /><div className="rounded-xl border p-8 text-sm text-muted-foreground">Loading your affiliate account…</div></div>
+
+  if (loadError) return (
+    <div className="space-y-4">
+      <PageHeader eyebrow="Affiliate programme" title="Refer students. Earn rewards." />
+      <section role="alert" className="rounded-xl border border-destructive/30 bg-destructive/5 p-6">
+        <p className="text-sm text-foreground">{loadError}</p>
+        <Button type="button" variant="outline" className="mt-4" onClick={() => void load()}>Retry</Button>
+      </section>
+    </div>
+  )
 
   if (!account) return (
     <div className="mx-auto max-w-3xl space-y-6">

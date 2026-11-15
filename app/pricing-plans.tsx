@@ -26,17 +26,78 @@ type RazorpayOptions = {
   handler: (response: { razorpay_payment_id: string; razorpay_order_id: string; razorpay_signature: string }) => void
   prefill?: { name?: string }
   theme?: { color?: string }
+  modal?: { ondismiss?: () => void }
 }
+
+type PaymentVerification = {
+  razorpay_payment_id: string
+  razorpay_order_id: string
+  razorpay_signature: string
+  planKey: string
+}
+
+const PENDING_PAYMENT_STORAGE_KEY = "studybench:pending-payment-verification"
 
 const plans = Object.values(ACTIVE_PURCHASE_PLANS)
 
 export function PricingPlans() {
   const { state, activatePremium } = useStore()
   const [checkingOutPlan, setCheckingOutPlan] = React.useState<string | null>(null)
+  const [checkoutError, setCheckoutError] = React.useState<{ plan: PurchasePlan; message: string } | null>(null)
+  const [pendingPayment, setPendingPayment] = React.useState<PaymentVerification | null>(null)
+  const [verifyingPayment, setVerifyingPayment] = React.useState(false)
+
+  React.useEffect(() => {
+    try {
+      const saved = sessionStorage.getItem(PENDING_PAYMENT_STORAGE_KEY)
+      if (saved) setPendingPayment(JSON.parse(saved) as PaymentVerification)
+    } catch {
+      sessionStorage.removeItem(PENDING_PAYMENT_STORAGE_KEY)
+    }
+  }, [])
+
+  async function verifyPayment(payment: PaymentVerification) {
+    setVerifyingPayment(true)
+    let retryable = true
+    try {
+      const { planKey, ...razorpayResponse } = payment
+      const response = await fetch("/api/razorpay/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(razorpayResponse),
+      })
+      retryable = response.status >= 500 || response.status === 401 || response.status === 429
+      const result = await readApiJson<{ error?: string; premiumUntil?: string }>(response, "Payment verification failed.")
+      if (!response.ok) throw new Error(result.error ?? "Payment verification is still pending.")
+      const plan = ACTIVE_PURCHASE_PLANS[planKey]
+      activatePremium(result.premiumUntil)
+      setPendingPayment(null)
+      sessionStorage.removeItem(PENDING_PAYMENT_STORAGE_KEY)
+      setCheckingOutPlan(null)
+      toast.success("Premium activated", {
+        description: `Your ${plan?.entitlementDays === 180 ? "six-month" : "one-year"} plan is active.`,
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Payment verification is still pending. Please retry."
+      if (retryable) {
+        setPendingPayment(payment)
+        try { sessionStorage.setItem(PENDING_PAYMENT_STORAGE_KEY, JSON.stringify(payment)) } catch { /* Webhook can still reconcile the payment. */ }
+      } else {
+        setPendingPayment(null)
+        sessionStorage.removeItem(PENDING_PAYMENT_STORAGE_KEY)
+      }
+      setCheckingOutPlan(null)
+      toast.error(message)
+    } finally {
+      setVerifyingPayment(false)
+    }
+  }
 
   async function startCheckout(plan: PurchasePlan) {
     if (checkingOutPlan) return
     setCheckingOutPlan(plan.planKey)
+    setCheckoutError(null)
+    let checkoutOpened = false
     try {
       await loadRazorpayCheckout()
       const orderResponse = await fetch("/api/razorpay/order", {
@@ -66,31 +127,17 @@ export function PricingPlans() {
         order_id: order.orderId,
         prefill: { name: state.profile.name },
         theme: { color: "#218b75" },
-        handler: async (response) => {
-          const verifyResponse = await fetch("/api/razorpay/verify", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(response),
-          })
-          const verified = await readApiJson<{ error?: string; premiumUntil?: string }>(
-            verifyResponse,
-            "Payment verification failed.",
-          )
-          if (!verifyResponse.ok) {
-            toast.error(verified.error ?? "Payment verification failed")
-            return
-          }
-          activatePremium(verified.premiumUntil)
-          toast.success("Premium activated", {
-            description: `Your ${plan.entitlementDays === 180 ? "six-month" : "one-year"} plan is active.`,
-          })
-        },
+        handler: (response) => void verifyPayment({ ...response, planKey: plan.planKey }),
+        modal: { ondismiss: () => setCheckingOutPlan(null) },
       })
       checkout.open()
+      checkoutOpened = true
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Could not start checkout")
+      const message = error instanceof Error ? error.message : "Could not start checkout. Please try again."
+      setCheckoutError({ plan, message })
+      toast.error(message)
     } finally {
-      setCheckingOutPlan(null)
+      if (!checkoutOpened) setCheckingOutPlan(null)
     }
   }
 
@@ -108,6 +155,22 @@ export function PricingPlans() {
             <p className="font-semibold">Premium is active</p>
             <p className="mt-1 text-muted-foreground">You can add more time by choosing a plan below.</p>
           </div>
+        </div>
+      ) : null}
+
+      {checkoutError ? (
+        <div role="alert" className="flex flex-col items-start gap-3 rounded-xl border border-destructive/30 bg-destructive/5 p-4 sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-sm">{checkoutError.message}</p>
+          <Button type="button" variant="outline" onClick={() => void startCheckout(checkoutError.plan)}>Retry checkout</Button>
+        </div>
+      ) : null}
+
+      {pendingPayment ? (
+        <div role="status" className="flex flex-col items-start gap-3 rounded-xl border border-amber-500/40 bg-amber-500/5 p-4 sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-sm">Your payment was received and is being reconciled. Please do not pay again.</p>
+          <Button type="button" variant="outline" onClick={() => void verifyPayment(pendingPayment)} disabled={verifyingPayment}>
+            {verifyingPayment ? "Checking payment…" : "Check payment status"}
+          </Button>
         </div>
       ) : null}
 
@@ -177,29 +240,59 @@ async function readApiJson<T extends { error?: string }>(response: Response, fal
   throw new Error(body.trim() || fallbackMessage)
 }
 
+let razorpayLoadPromise: Promise<void> | null = null
+
 function loadRazorpayCheckout() {
-  return new Promise<void>((resolve, reject) => {
-    if (typeof window === "undefined") {
-      reject(new Error("Checkout is available only in the browser."))
-      return
-    }
-    if (window.Razorpay) {
-      resolve()
-      return
-    }
+  if (typeof window === "undefined") return Promise.reject(new Error("Checkout is available only in the browser."))
+  if (window.Razorpay) return Promise.resolve()
+  if (razorpayLoadPromise) return razorpayLoadPromise
+
+  razorpayLoadPromise = new Promise<void>((resolve, reject) => {
+    const scriptUrl = "https://checkout.razorpay.com/v1/checkout.js"
     const existing = document.querySelector<HTMLScriptElement>(
-      'script[src="https://checkout.razorpay.com/v1/checkout.js"]',
+      `script[src="${scriptUrl}"]`,
     )
-    if (existing) {
-      existing.addEventListener("load", () => resolve(), { once: true })
-      existing.addEventListener("error", () => reject(new Error("Razorpay checkout failed to load.")), { once: true })
+    const script = existing ?? document.createElement("script")
+    let settled = false
+    const timeoutId = window.setTimeout(() => {
+      finish(new Error("Razorpay checkout took too long to load. Check your connection or content blocker and retry."))
+    }, 15_000)
+
+    function finish(error?: Error) {
+      if (settled) return
+      settled = true
+      window.clearTimeout(timeoutId)
+      script.removeEventListener("load", handleLoad)
+      script.removeEventListener("error", handleError)
+      if (error) {
+        script.remove()
+        reject(error)
+      }
+      else resolve()
+    }
+    function handleLoad() {
+      if (window.Razorpay) finish()
+      else finish(new Error("Razorpay checkout did not initialize. Please retry."))
+    }
+    function handleError() {
+      finish(new Error("Razorpay checkout could not load. Check your connection or content blocker and retry."))
+    }
+
+    if (window.Razorpay) {
+      finish()
       return
     }
-    const script = document.createElement("script")
-    script.src = "https://checkout.razorpay.com/v1/checkout.js"
-    script.async = true
-    script.onload = () => resolve()
-    script.onerror = () => reject(new Error("Razorpay checkout failed to load."))
-    document.body.appendChild(script)
+    script.addEventListener("load", handleLoad, { once: true })
+    script.addEventListener("error", handleError, { once: true })
+    if (!existing) {
+      script.src = scriptUrl
+      script.async = true
+      document.head.appendChild(script)
+    }
   })
+  razorpayLoadPromise = razorpayLoadPromise.catch((error: unknown) => {
+    razorpayLoadPromise = null
+    throw error
+  })
+  return razorpayLoadPromise
 }

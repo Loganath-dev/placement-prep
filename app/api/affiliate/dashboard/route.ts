@@ -15,28 +15,65 @@ type AffiliateCommissionRow = {
 }
 
 export async function GET() {
+  let stage = "initialize"
   try {
-    return await getAffiliateDashboard()
+    return await getAffiliateDashboard((value) => { stage = value })
   } catch (error) {
-    console.error("Affiliate dashboard request failed:", error)
+    console.error("Affiliate dashboard request failed:", {
+      operation: stage,
+      errorName: error instanceof Error ? error.name : "UnknownError",
+    })
+    if (stage === "rate-limit") {
+      return NextResponse.json(
+        { error: "Affiliate dashboard is temporarily unavailable. Please retry shortly.", errorCode: "RATE_LIMIT_UNAVAILABLE" },
+        { status: 503 },
+      )
+    }
     return NextResponse.json({ error: "Could not load affiliate account. Please try again." }, { status: 500 })
   }
 }
 
-async function getAffiliateDashboard() {
+function reportQueryFailure(operation: string, error: { code?: string } | null) {
+  if (!error) return
+  console.error("Affiliate dashboard database query failed:", {
+    operation,
+    code: typeof error.code === "string" ? error.code : "UNKNOWN",
+  })
+}
+
+async function getAffiliateDashboard(setStage: (stage: string) => void) {
+  setStage("create-auth-client")
   const supabase = await createClient()
+  setStage("authenticate-user")
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return NextResponse.json({ error: "Not authenticated." }, { status: 401 })
+  setStage("rate-limit")
   const { allowed } = await rateLimit(`affiliate-dashboard:${user.id}`, 60, 60 * 60 * 1000)
   if (!allowed) return NextResponse.json({ error: "Too many requests." }, { status: 429 })
 
+  setStage("create-admin-client")
   const admin = createAdminClient()
-  const [accountRes, commissionsRes, referralsRes, payoutsRes] = await Promise.all([
-    admin
-      .from("affiliate_accounts")
-      .select("referral_code,status,terms_version,privacy_version,accepted_at,created_at,upi_id,upi_name")
-      .eq("user_id", user.id)
-      .maybeSingle(),
+  setStage("load-affiliate-account")
+  const accountRes = await admin
+    .from("affiliate_accounts")
+    .select("referral_code,status,terms_version,privacy_version,accepted_at,created_at,upi_id,upi_name")
+    .eq("user_id", user.id)
+    .maybeSingle()
+  if (accountRes.error) {
+    reportQueryFailure("affiliate_accounts.select", accountRes.error)
+    return NextResponse.json({ error: "Could not load affiliate account. Please try again." }, { status: 500 })
+  }
+
+  // No account is an application state, not a reason to query activity tables.
+  if (!accountRes.data) {
+    return NextResponse.json(
+      { account: null, referralsCount: 0, referrals: [], premiumConversions: 0, commissions: [], payouts: [] },
+      { headers: { "Cache-Control": "private, no-store, max-age=0" } },
+    )
+  }
+
+  setStage("load-affiliate-activity")
+  const [commissionsRes, referralsRes, payoutsRes] = await Promise.all([
     // buyer_id is used only for an aggregate conversion count on the server.
     // It and payment_id/payment amount are never returned to the referrer.
     admin
@@ -56,7 +93,9 @@ async function getAffiliateDashboard() {
       .order("created_at", { ascending: false }),
   ])
 
-  if (accountRes.error) return NextResponse.json({ error: "Could not load affiliate account." }, { status: 500 })
+  reportQueryFailure("affiliate_commissions.select", commissionsRes.error)
+  reportQueryFailure("profiles.referred_by.select", referralsRes.error)
+  reportQueryFailure("affiliate_payouts.select", payoutsRes.error)
   if (commissionsRes.error || referralsRes.error || payoutsRes.error) {
     return NextResponse.json({ error: "Could not load affiliate activity." }, { status: 500 })
   }
@@ -64,13 +103,17 @@ async function getAffiliateDashboard() {
   const commissionRows = (commissionsRes.data ?? []) as AffiliateCommissionRow[]
   const referredProfiles = (referralsRes.data ?? []) as { id: string; name: string | null; created_at: string | null }[]
   const referredIds = referredProfiles.map((row) => row.id)
+  setStage("load-referred-payments")
   const paymentsRes = referredIds.length
     ? await admin.from("payments")
         .select("user_id,amount,plan_key,created_at")
         .in("user_id", referredIds)
         .order("created_at", { ascending: false })
     : { data: [], error: null }
-  if (paymentsRes.error) return NextResponse.json({ error: "Could not reconcile referred student purchases." }, { status: 500 })
+  if (paymentsRes.error) {
+    reportQueryFailure("payments.referred_users.select", paymentsRes.error)
+    return NextResponse.json({ error: "Could not reconcile referred student purchases." }, { status: 500 })
+  }
   const paymentByUser = new Map<string, { amount: number; plan_key: string | null; created_at: string }>()
   for (const payment of (paymentsRes.data ?? []) as { user_id: string; amount: number; plan_key: string | null; created_at: string }[]) {
     if (!paymentByUser.has(payment.user_id)) paymentByUser.set(payment.user_id, payment)

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server"
 import { getActivePurchasePlan } from "@/lib/subscriptions/plans"
 import { getRazorpayEnvOrNull } from "@/lib/env"
+import { logger } from "@/lib/logger"
 import { rateLimit } from "@/lib/rate-limit"
 import { createClient } from "@/lib/supabase/server"
 import { hasTrustedRequestOrigin } from "@/lib/security/request-origin"
@@ -15,15 +16,6 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Cross-origin request rejected." }, { status: 403 })
   }
 
-  const razorpay = getRazorpayEnvOrNull()
-  if (!razorpay) {
-    return NextResponse.json(
-      { error: "Razorpay keys are not configured." },
-      { status: 500 },
-    )
-  }
-  const { keyId, keySecret } = razorpay
-
   // Authenticate the caller.
   const supabase = await createClient()
   const {
@@ -32,6 +24,22 @@ export async function POST(request: Request) {
   if (!user) {
     return NextResponse.json({ error: "Not authenticated." }, { status: 401 })
   }
+
+  const razorpay = getRazorpayEnvOrNull()
+  if (!razorpay) {
+    logger.error("Razorpay order configuration is incomplete", {
+      operation: "razorpay.order.configuration",
+      missing: [
+        ...(!process.env.RAZORPAY_KEY_ID?.trim() ? ["RAZORPAY_KEY_ID"] : []),
+        ...(!process.env.RAZORPAY_KEY_SECRET?.trim() ? ["RAZORPAY_KEY_SECRET"] : []),
+      ],
+    })
+    return NextResponse.json(
+      { error: "Online payments are temporarily unavailable. Please try again later.", errorCode: "RAZORPAY_NOT_CONFIGURED" },
+      { status: 503 },
+    )
+  }
+  const { keyId, keySecret } = razorpay
 
   const bodyValue: unknown = await request.json().catch(() => null)
   const planKey = bodyValue && typeof bodyValue === "object" && !Array.isArray(bodyValue)
@@ -43,7 +51,19 @@ export async function POST(request: Request) {
   }
 
   // 5 order attempts per user per hour.
-  const { allowed } = await rateLimit(`order:${user.id}`, 5, 60 * 60 * 1000)
+  let allowed: boolean
+  try {
+    ;({ allowed } = await rateLimit(`order:${user.id}`, 5, 60 * 60 * 1000))
+  } catch (error) {
+    logger.error("Razorpay order rate limiter unavailable", {
+      operation: "razorpay.order.rate_limit",
+      errorName: error instanceof Error ? error.name : "UnknownError",
+    })
+    return NextResponse.json(
+      { error: "Checkout is temporarily unavailable. Please retry shortly.", errorCode: "RATE_LIMIT_UNAVAILABLE" },
+      { status: 503 },
+    )
+  }
   if (!allowed) {
     return NextResponse.json({ error: "Too many requests. Try again later." }, { status: 429 })
   }
@@ -66,22 +86,51 @@ export async function POST(request: Request) {
       cache: "no-store",
       signal: AbortSignal.timeout(12_000),
     })
-  } catch {
-    return NextResponse.json({ error: "Razorpay is temporarily unavailable. Please retry." }, { status: 502 })
+  } catch (error) {
+    logger.error("Razorpay order request failed", {
+      operation: "razorpay.order.create",
+      errorName: error instanceof Error ? error.name : "UnknownError",
+    })
+    return NextResponse.json(
+      { error: "Razorpay could not be reached. Please retry checkout.", errorCode: "RAZORPAY_UNAVAILABLE" },
+      { status: 502 },
+    )
   }
 
   const data = await response.json().catch(() => null)
   if (!response.ok) {
+    const invalidCredentials = response.status === 401 || response.status === 403
+    const rateLimited = response.status === 429
+    logger.error("Razorpay rejected order creation", {
+      operation: "razorpay.order.create",
+      providerStatus: response.status,
+      category: invalidCredentials ? "credentials" : rateLimited ? "rate_limit" : "provider_rejection",
+    })
     return NextResponse.json(
-      { error: data?.error?.description ?? "Could not create Razorpay order." },
-      { status: response.status >= 400 && response.status < 500 ? response.status : 502 },
+      {
+        error: invalidCredentials
+          ? "Payment configuration was rejected. Please contact support."
+          : rateLimited
+            ? "Razorpay is receiving too many requests. Please retry shortly."
+            : "Razorpay could not create the order. Please retry checkout.",
+        errorCode: invalidCredentials
+          ? "RAZORPAY_INVALID_CREDENTIALS"
+          : rateLimited
+            ? "RAZORPAY_RATE_LIMITED"
+            : "RAZORPAY_ORDER_REJECTED",
+      },
+      { status: invalidCredentials ? 503 : rateLimited ? 503 : 502 },
     )
   }
   if (
     !data || typeof data.id !== "string" || !data.id.startsWith("order_") ||
     data.amount !== plan.amountPaise || data.currency !== "INR"
   ) {
-    return NextResponse.json({ error: "Razorpay returned an invalid order response." }, { status: 502 })
+    logger.error("Razorpay returned an invalid order response", { operation: "razorpay.order.response" })
+    return NextResponse.json(
+      { error: "The payment service returned an invalid order. Please retry later.", errorCode: "RAZORPAY_INVALID_ORDER" },
+      { status: 502 },
+    )
   }
 
   return NextResponse.json({

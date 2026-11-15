@@ -171,7 +171,7 @@ export default function OnboardingPage() {
                     ? "Choose at least one language for your programming-first study plan. You can add more later."
                     : "Your first priority is " + focusTitle.toLowerCase() + ". You can skip this and add a language whenever you’re ready."}
                 </p>
-                <div className="mt-8 grid gap-3 sm:grid-cols-2">
+                <div className="mt-8 grid grid-cols-1 gap-3 sm:grid-cols-2">
                   {PROGRAMMING_PATHS.filter((path) => path.kind === "language").map((path) => {
                     const selected = preferences.selectedLanguages.includes(path.id)
                     return (
@@ -180,9 +180,9 @@ export default function OnboardingPage() {
                         selectedLanguages: selected
                           ? value.selectedLanguages.filter((id) => id !== path.id)
                           : [...value.selectedLanguages, path.id],
-                      }))} className={cn("flex min-h-[68px] items-center gap-3 rounded-2xl border bg-white px-4 py-3 text-left transition-[border-color,background-color,box-shadow] duration-200 hover:border-slate-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#315fca]", selected ? "border-[#315fca] bg-[#eef3ff] shadow-[0_0_0_2px_rgba(49,95,202,0.10)]" : "border-slate-200")}>
+                      }))} className={cn("flex min-h-[76px] w-full min-w-0 items-center gap-3 rounded-2xl border bg-white px-4 py-3 text-left whitespace-normal break-words transition-[border-color,background-color,box-shadow] duration-200 hover:border-slate-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#315fca]", selected ? "border-[#315fca] bg-[#eef3ff] shadow-[0_0_0_2px_rgba(49,95,202,0.10)]" : "border-slate-200")}>
                         <span className={cn("grid size-10 shrink-0 place-items-center rounded-xl text-sm font-bold", selected ? "bg-[#315fca] text-white" : "bg-slate-100 text-slate-600")}>{path.short}</span>
-                        <span className="min-w-0 flex-1"><span className="block text-sm font-semibold text-slate-900">{path.name}</span><span className="mt-0.5 block text-xs text-slate-500">{path.description}</span></span>
+                        <span className="min-w-0 flex-1"><span className="block break-words text-sm font-semibold text-slate-900">{path.name}</span><span className="mt-1 block whitespace-normal break-words text-xs leading-5 text-slate-500">{path.description}</span></span>
                         <span className={cn("grid size-5 shrink-0 place-items-center rounded-full border", selected ? "border-[#315fca] bg-[#315fca] text-white" : "border-slate-300 text-transparent")}>{selected ? <Check className="size-3.5" /> : null}</span>
                       </button>
                     )

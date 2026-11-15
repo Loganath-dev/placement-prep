@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
-const { getUser, from } = vi.hoisted(() => ({
+const { getUser, from, rateLimit } = vi.hoisted(() => ({
   getUser: vi.fn(),
   from: vi.fn(),
+  rateLimit: vi.fn(),
 }))
 
 vi.mock("@/lib/supabase/server", () => ({
@@ -11,16 +12,27 @@ vi.mock("@/lib/supabase/server", () => ({
 vi.mock("@/lib/supabase/admin", () => ({
   createAdminClient: vi.fn(() => ({ from })),
 }))
+vi.mock("@/lib/rate-limit", () => ({ rateLimit }))
 
 import { GET } from "@/app/api/affiliate/dashboard/route"
 
-function queryResult(data: unknown, count: number | null = null) {
-  const result = { data, count, error: null }
+function queryResult(data: unknown, count: number | null = null, error: { code?: string } | null = null) {
+  const result = { data, count, error }
   const query: Record<string, unknown> = {}
   query.select = () => query
   query.eq = () => query
   query.in = () => query
-  query.order = () => query
+  query.order = (column: string, options?: { ascending?: boolean }) => {
+    if (Array.isArray(result.data) && column === "created_at") {
+      const rows = [...result.data] as { created_at?: string | null }[]
+      rows.sort((left, right) => {
+        const direction = options?.ascending === false ? -1 : 1
+        return direction * String(left.created_at ?? "").localeCompare(String(right.created_at ?? ""))
+      })
+      result.data = rows
+    }
+    return query
+  }
   query.maybeSingle = async () => result
   query.then = (resolve: (value: typeof result) => unknown, reject?: (reason: unknown) => unknown) =>
     Promise.resolve(result).then(resolve, reject)
@@ -31,6 +43,7 @@ describe("GET /api/affiliate/dashboard privacy boundary", () => {
   beforeEach(() => {
     vi.clearAllMocks()
     getUser.mockResolvedValue({ data: { user: { id: "referrer-1" } } })
+    rateLimit.mockResolvedValue({ allowed: true, remaining: 59 })
     from.mockImplementation((table: string) => {
       if (table === "affiliate_accounts") {
         return queryResult({
@@ -91,14 +104,10 @@ describe("GET /api/affiliate/dashboard privacy boundary", () => {
         { studentName: "Student One", joinedAt: "2026-11-01T00:00:00.000Z", planLabel: "1-year Premium (₹499)", paymentStatus: "Premium payment captured" },
       ],
       premiumConversions: 1,
-      commissions: [
-        { id: "commission-1", planLabel: "1-year Premium (₹499)", commission_amount: 5000, status: "approved" },
-        { id: "commission-refunded", planLabel: "6-month Premium (₹299)", commission_amount: 2500, status: "refunded" },
-      ],
     })
     const serialized = JSON.stringify(body)
     expect(body.commissions).toHaveLength(2)
-    expect(body.commissions.map((row: { id: string }) => row.id)).toEqual(["commission-1", "commission-refunded"])
+    expect(body.commissions.map((row: { id: string }) => row.id)).toEqual(["commission-refunded", "commission-1"])
     expect(body.commissions.find((row: { id: string }) => row.id === "commission-refunded")?.status).toBe("refunded")
     expect(serialized).not.toContain("private-buyer-id")
     expect(serialized).not.toContain("private-payment-id")
@@ -138,5 +147,38 @@ describe("GET /api/affiliate/dashboard privacy boundary", () => {
     getUser.mockResolvedValueOnce({ data: { user: null } })
     const response = await GET()
     expect(response.status).toBe(401)
+  })
+
+  it("returns the not-applied state without querying activity tables", async () => {
+    from.mockImplementation(() => queryResult(null))
+    const response = await GET()
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({ account: null, referralsCount: 0, referrals: [], commissions: [], payouts: [] })
+    expect(from).toHaveBeenCalledTimes(1)
+    expect(from).toHaveBeenCalledWith("affiliate_accounts")
+  })
+
+  it("records an operation and safe database code when account loading fails", async () => {
+    from.mockImplementation(() => queryResult(null, null, { code: "42703" }))
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined)
+    try {
+      const response = await GET()
+      expect(response.status).toBe(500)
+      expect(await response.json()).toMatchObject({ error: "Could not load affiliate account. Please try again." })
+      expect(errorSpy).toHaveBeenCalledWith("Affiliate dashboard database query failed:", {
+        operation: "affiliate_accounts.select",
+        code: "42703",
+      })
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
+
+  it("returns a retryable service error when the production rate limiter is unavailable", async () => {
+    rateLimit.mockRejectedValueOnce(new Error("rate limiter unavailable"))
+    const response = await GET()
+    expect(response.status).toBe(503)
+    expect(await response.json()).toMatchObject({ errorCode: "RATE_LIMIT_UNAVAILABLE" })
+    expect(from).not.toHaveBeenCalled()
   })
 })
